@@ -4,7 +4,7 @@ use aya::maps::perf::AsyncPerfEventArray;
 use aya::programs::TracePoint;
 use aya::{include_bytes_aligned, Ebpf};
 use aya_log::EbpfLogger;
-use bot_analyzer_common::{ExecEvent};
+use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent};
 use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::signal;
@@ -21,7 +21,10 @@ async fn main() -> anyhow::Result<()> {
     let conn = Arc::new(Mutex::new(db::init_db("behavioral_data.db")?));
     info!("Database initialized.");
 
-    let bpf_data = include_bytes_aligned!("../../bot-analyzer-ebpf/src/main.rs");
+    #[cfg(debug_assertions)]
+    let bpf_data = include_bytes_aligned!("../../target/bpfel-unknown-none/debug/bot-analyzer-ebpf");
+    #[cfg(not(debug_assertions))]
+    let bpf_data = include_bytes_aligned!("../../target/bpfel-unknown-none/release/bot-analyzer-ebpf");
 
     let mut bpf = match Ebpf::load(bpf_data) {
         Ok(b) => b,
@@ -41,7 +44,17 @@ async fn main() -> anyhow::Result<()> {
     program_exec.load()?;
     program_exec.attach("sched", "sched_process_exec")?;
 
-    let mut exec_perf_array = AsyncPerfEventArray::try_from(bpf.map_mut("EXEC_EVENTS").unwrap())?;
+    let program_open: &mut TracePoint = bpf.program_mut("sys_enter_openat").unwrap().try_into()?;
+    program_open.load()?;
+    program_open.attach("syscalls", "sys_enter_openat")?;
+
+    let program_connect: &mut TracePoint = bpf.program_mut("sys_enter_connect").unwrap().try_into()?;
+    program_connect.load()?;
+    program_connect.attach("syscalls", "sys_enter_connect")?;
+
+    let mut exec_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("EXEC_EVENTS").unwrap())?;
+    let mut open_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("OPEN_EVENTS").unwrap())?;
+    let mut connect_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("CONNECT_EVENTS").unwrap())?;
 
     let online_cpus = aya::util::online_cpus().map_err(|(_, e)| anyhow::anyhow!("Failed to get online CPUs: {}", e))?;
 
@@ -49,13 +62,12 @@ async fn main() -> anyhow::Result<()> {
 
     for cpu_id in online_cpus {
         let mut exec_buf = exec_perf_array.open(cpu_id, None)?;
+        let mut open_buf = open_perf_array.open(cpu_id, None)?;
+        let mut connect_buf = connect_perf_array.open(cpu_id, None)?;
+
         let conn_exec = Arc::clone(&conn);
-
         tasks.push(Box::pin(async move {
-            let mut buffers = (0..10)
-                .map(|_| BytesMut::with_capacity(1024))
-                .collect::<Vec<_>>();
-
+            let mut buffers = (0..10).map(|_| BytesMut::with_capacity(1024)).collect::<Vec<_>>();
             loop {
                 match exec_buf.read_events(&mut buffers).await {
                     Ok(events) => {
@@ -68,10 +80,47 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     },
-                    Err(e) => {
-                        error!("Error reading exec events: {}", e);
-                        break;
-                    }
+                    Err(e) => { error!("Error reading exec events: {}", e); break; }
+                }
+            }
+        }));
+
+        let conn_open = Arc::clone(&conn);
+        tasks.push(Box::pin(async move {
+            let mut buffers = (0..10).map(|_| BytesMut::with_capacity(1024)).collect::<Vec<_>>();
+            loop {
+                match open_buf.read_events(&mut buffers).await {
+                    Ok(events) => {
+                        for i in 0..events.read {
+                            let buf = &buffers[i];
+                            let event = unsafe { (buf.as_ptr() as *const OpenEvent).read_unaligned() };
+                            let conn = conn_open.lock().await;
+                            if let Err(e) = db::log_open_event(&conn, &event) {
+                                error!("Failed to log open event: {}", e);
+                            }
+                        }
+                    },
+                    Err(e) => { error!("Error reading open events: {}", e); break; }
+                }
+            }
+        }));
+
+        let conn_connect = Arc::clone(&conn);
+        tasks.push(Box::pin(async move {
+            let mut buffers = (0..10).map(|_| BytesMut::with_capacity(1024)).collect::<Vec<_>>();
+            loop {
+                match connect_buf.read_events(&mut buffers).await {
+                    Ok(events) => {
+                        for i in 0..events.read {
+                            let buf = &buffers[i];
+                            let event = unsafe { (buf.as_ptr() as *const ConnectEvent).read_unaligned() };
+                            let conn = conn_connect.lock().await;
+                            if let Err(e) = db::log_connect_event(&conn, &event) {
+                                error!("Failed to log connect event: {}", e);
+                            }
+                        }
+                    },
+                    Err(e) => { error!("Error reading connect events: {}", e); break; }
                 }
             }
         }));
@@ -130,5 +179,67 @@ mod tests {
 
         assert_eq!(pid, 1234);
         assert_eq!(comm_str, "test");
+    }
+
+    #[tokio::test]
+    async fn test_log_open_event() {
+        let tmp_file = NamedTempFile::new().unwrap();
+        let path = tmp_file.path().to_str().unwrap();
+        let conn = db::init_db(path).unwrap();
+
+        let mut comm = [0u8; 16];
+        comm[..4].copy_from_slice(b"test");
+        let mut filename = [0u8; 128];
+        filename[..9].copy_from_slice(b"/etc/pwd\0");
+
+        let event = OpenEvent {
+            pid: 1234,
+            comm,
+            filename,
+            flags: 0,
+        };
+
+        let res = db::log_open_event(&conn, &event);
+        assert!(res.is_ok());
+
+        let mut stmt = conn.prepare("SELECT pid, filename FROM open_events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let pid: u32 = row.get(0).unwrap();
+        let filename_str: String = row.get(1).unwrap();
+
+        assert_eq!(pid, 1234);
+        assert_eq!(filename_str, "/etc/pwd");
+    }
+
+    #[tokio::test]
+    async fn test_log_connect_event() {
+        let tmp_file = NamedTempFile::new().unwrap();
+        let path = tmp_file.path().to_str().unwrap();
+        let conn = db::init_db(path).unwrap();
+
+        let mut comm = [0u8; 16];
+        comm[..4].copy_from_slice(b"test");
+
+        let event = ConnectEvent {
+            pid: 1234,
+            comm,
+            addr: [127, 0, 0, 1],
+            port: 8080,
+        };
+
+        let res = db::log_connect_event(&conn, &event);
+        assert!(res.is_ok());
+
+        let mut stmt = conn.prepare("SELECT pid, addr, port FROM connect_events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let pid: u32 = row.get(0).unwrap();
+        let addr_str: String = row.get(1).unwrap();
+        let port: u16 = row.get(2).unwrap();
+
+        assert_eq!(pid, 1234);
+        assert_eq!(addr_str, "127.0.0.1");
+        assert_eq!(port, 8080);
     }
 }
