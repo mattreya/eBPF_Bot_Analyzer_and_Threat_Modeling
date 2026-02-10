@@ -1,0 +1,134 @@
+mod db;
+
+use aya::maps::perf::AsyncPerfEventArray;
+use aya::programs::TracePoint;
+use aya::{include_bytes_aligned, Ebpf};
+use aya_log::EbpfLogger;
+use bot_analyzer_common::{ExecEvent};
+use log::{error, info, warn};
+use std::sync::Arc;
+use tokio::signal;
+use bytes::BytesMut;
+use tokio::sync::Mutex;
+use futures::stream::{FuturesUnordered, StreamExt};
+use std::future::Future;
+use std::pin::Pin;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    env_logger::init();
+
+    let conn = Arc::new(Mutex::new(db::init_db("behavioral_data.db")?));
+    info!("Database initialized.");
+
+    let bpf_data = include_bytes_aligned!("../../bot-analyzer-ebpf/src/main.rs");
+
+    let mut bpf = match Ebpf::load(bpf_data) {
+        Ok(b) => b,
+        Err(e) => {
+            error!("Failed to load eBPF bytecode: {}. (Expected if not compiled for BPF target)", e);
+            info!("Waiting for Ctrl+C (running without eBPF)...");
+            signal::ctrl_c().await?;
+            return Ok(());
+        }
+    };
+
+    if let Err(e) = EbpfLogger::init(&mut bpf) {
+        warn!("failed to initialize eBPF logger: {}", e);
+    }
+
+    let program_exec: &mut TracePoint = bpf.program_mut("sched_process_exec").unwrap().try_into()?;
+    program_exec.load()?;
+    program_exec.attach("sched", "sched_process_exec")?;
+
+    let mut exec_perf_array = AsyncPerfEventArray::try_from(bpf.map_mut("EXEC_EVENTS").unwrap())?;
+
+    let online_cpus = aya::util::online_cpus().map_err(|(_, e)| anyhow::anyhow!("Failed to get online CPUs: {}", e))?;
+
+    let mut tasks = FuturesUnordered::<Pin<Box<dyn Future<Output = ()>>>>::new();
+
+    for cpu_id in online_cpus {
+        let mut exec_buf = exec_perf_array.open(cpu_id, None)?;
+        let conn_exec = Arc::clone(&conn);
+
+        tasks.push(Box::pin(async move {
+            let mut buffers = (0..10)
+                .map(|_| BytesMut::with_capacity(1024))
+                .collect::<Vec<_>>();
+
+            loop {
+                match exec_buf.read_events(&mut buffers).await {
+                    Ok(events) => {
+                        for i in 0..events.read {
+                            let buf = &buffers[i];
+                            let event = unsafe { (buf.as_ptr() as *const ExecEvent).read_unaligned() };
+                            let conn = conn_exec.lock().await;
+                            if let Err(e) = db::log_exec_event(&conn, &event) {
+                                error!("Failed to log exec event: {}", e);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        error!("Error reading exec events: {}", e);
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    info!("Waiting for events... Press Ctrl+C to exit.");
+
+    tokio::select! {
+        _ = signal::ctrl_c() => info!("Exiting..."),
+        _ = tasks.next() => info!("A task exited unexpectedly"),
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+    use bot_analyzer_common::ExecEvent;
+
+    #[tokio::test]
+    async fn test_db_init() {
+        let tmp_file = NamedTempFile::new().unwrap();
+        let path = tmp_file.path().to_str().unwrap();
+        let res = db::init_db(path);
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_log_exec_event() {
+        let tmp_file = NamedTempFile::new().unwrap();
+        let path = tmp_file.path().to_str().unwrap();
+        let conn = db::init_db(path).unwrap();
+
+        let mut comm = [0u8; 16];
+        comm[..4].copy_from_slice(b"test");
+        let mut filename = [0u8; 128];
+        filename[..8].copy_from_slice(b"/bin/ls\0");
+
+        let event = ExecEvent {
+            pid: 1234,
+            ppid: 1,
+            comm,
+            filename,
+        };
+
+        let res = db::log_exec_event(&conn, &event);
+        assert!(res.is_ok());
+
+        let mut stmt = conn.prepare("SELECT pid, comm FROM exec_events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let pid: u32 = row.get(0).unwrap();
+        let comm_str: String = row.get(1).unwrap();
+
+        assert_eq!(pid, 1234);
+        assert_eq!(comm_str, "test");
+    }
+}
