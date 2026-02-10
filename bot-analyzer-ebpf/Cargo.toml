@@ -1,0 +1,13 @@
+[package]
+name = "bot-analyzer-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aya-ebpf = "0.1.1"
+aya-log-ebpf = "0.1.0"
+bot-analyzer-common = { path = "../bot-analyzer-common" }
+
+[[bin]]
+name = "bot-analyzer-ebpf"
+path = "src/main.rs"

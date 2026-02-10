@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "bot-analyzer",
+    "bot-analyzer-common",
+    "bot-analyzer-ebpf",
+]
+resolver = "2"
