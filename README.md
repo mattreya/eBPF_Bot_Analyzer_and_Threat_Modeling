@@ -6,35 +6,64 @@ This repository is dedicated to the "Bot Behavioral Analysis" project, which ser
 
 The primary goal is to establish a controlled and isolated environment for executing and meticulously monitoring "captured bots" (e.g., OpenClaw, Moltbot). By capturing their precise system-level behaviors (syscalls, network activity, file I/O, process spawning) when they attempt to use CPU resources, we aim to build a robust database of behavioral signatures.
 
-## How it Integrates with eBPF CPU Guardian
-
-The behavioral patterns and signatures documented within this project will directly inform and refine the detection rules implemented in the `eBPF CPU Guardian`'s user-space Rust controller. This data-driven approach will lead to more accurate bot identification and fewer false positives.
-
-## Key Components & Workflow
+## Key Components
 
 1.  **Isolated Execution Environment:**
-    *   Bots will be run within isolated environments (e.g., Docker containers or Virtual Machines) to prevent contamination and allow for safe observation.
+    *   Bots are run within isolated Docker containers to prevent contamination and allow for safe observation.
 2.  **Granular Behavioral Monitoring:**
-    *   **eBPF:** Will be utilized to capture low-level system call activity, network interactions, file system operations, and process creation events.
-    *   **Complementary Tools:** `strace`, `lsof`, `tcpdump` may be used for deeper, more specific analysis where appropriate.
+    *   **eBPF:** Captures low-level system call activity, network interactions, file system operations, and process creation events.
 3.  **Data Collection & Storage:**
-    *   Collected behavioral data (syscalls with arguments, network connections, file access patterns, CPU usage) will be stored in a dedicated database.
-    *   Derived behavioral signatures will also be stored, forming a "threat intelligence" repository.
-4.  **Behavioral Pattern Extraction:**
-    *   Analysis tools will be developed to process the raw behavioral data and extract actionable patterns and fingerprints characteristic of specific bot behaviors.
+    *   Collected behavioral data is stored in a SQLite database (`behavioral_data.db`).
 
-## Initial Technical Choices
+## Getting Started
 
-*   **Isolated Environment:** Starting with **Docker containers** for ease of setup and iteration, with an option to move to **Virtual Machines (QEMU/KVM)** for stronger isolation if needed for hostile executables.
-*   **Monitoring:** Primarily **eBPF** for low-overhead, kernel-level observation.
-*   **Database:** (To be determined - user preference needed)
-*   **Development Language:** (To be determined - likely Rust or Python for analysis tools)
+### Prerequisites
 
-## Next Steps
+*   Rust nightly toolchain
+*   `bpf-linker`: `cargo install bpf-linker`
+*   `rust-src`: `rustup component add rust-src`
+*   Docker (for running the isolated environment)
 
-1.  Decide on the specific database technology for storing behavioral data.
-2.  Determine the development language for analysis tools within this project.
-3.  Set up the initial Docker-based isolated environment.
-4.  Develop initial eBPF programs for capturing basic behavioral events within the isolated environment.
-5.  Implement data ingestion and storage mechanisms.
-6.  Begin analyzing initial captured bot behaviors.
+### Building the eBPF Programs
+
+Use the provided script to build the eBPF programs:
+
+```bash
+chmod +x scripts/build_ebpf.sh
+./scripts/build_ebpf.sh
+```
+
+### Building and Running the User-space Agent
+
+The user-space agent must be run with root privileges to load eBPF programs.
+
+```bash
+cargo build
+sudo ./target/debug/bot-analyzer
+```
+
+### Running the Isolated Environment
+
+Build and run the Docker container for bot execution:
+
+```bash
+docker build -t bot-environment .
+docker run -it --name isolated-bot bot-environment
+```
+
+## Database Schema
+
+The collected data is stored in several tables in `behavioral_data.db`:
+*   `exec_events`: Process execution (pid, ppid, comm, filename)
+*   `open_events`: File open operations (pid, comm, filename, flags)
+*   `connect_events`: Outgoing network connections (pid, comm, addr, port)
+*   `bind_events`: Local port binding (pid, comm, addr, port)
+*   `file_action_events`: File system actions like mkdir and unlink (pid, comm, filename, action)
+
+## Testing
+
+You can run the user-space agent tests with:
+
+```bash
+cargo test -p bot-analyzer
+```
