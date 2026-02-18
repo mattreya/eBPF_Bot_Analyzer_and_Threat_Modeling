@@ -27,14 +27,14 @@ The behavioral patterns and signatures documented within this project will direc
 
 *   **Isolated Environment:** Starting with **Docker containers** for ease of setup and iteration, with an option to move to **Virtual Machines (QEMU/KVM)** for stronger isolation if needed for hostile executables.
 *   **Monitoring:** Primarily **eBPF** for low-overhead, kernel-level observation.
-*   **Database:** (To be determined - user preference needed)
-*   **Development Language:** (To be determined - likely Rust or Python for analysis tools)
+*   **Database:** **SQLite** for lightweight, local storage of behavioral events.
+*   **Development Language:** **Rust** for both the eBPF programs (using Aya) and the user-space analysis agent.
 
 ## Next Steps
 
-1.  Decide on the specific database technology for storing behavioral data.
-2.  Determine the development language for analysis tools within this project.
-3.  Set up the initial Docker-based isolated environment.
-4.  Develop initial eBPF programs for capturing basic behavioral events within the isolated environment.
-5.  Implement data ingestion and storage mechanisms.
+1.  ~~Decide on the specific database technology for storing behavioral data.~~ (SQLite chosen)
+2.  ~~Determine the development language for analysis tools within this project.~~ (Rust chosen)
+3.  Set up the initial Docker-based isolated environment. (In progress - `Dockerfile` present)
+4.  Expand eBPF programs for capturing additional behavioral events (bind, file actions).
+5.  Enhance data ingestion and storage mechanisms for new event types.
 6.  Begin analyzing initial captured bot behaviors.
