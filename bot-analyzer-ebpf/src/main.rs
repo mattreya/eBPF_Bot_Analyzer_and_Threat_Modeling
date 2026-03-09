@@ -8,7 +8,7 @@ use aya_ebpf::{
     programs::TracePointContext,
     EbpfContext,
 };
-use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent};
+use bot_analyzer_common::{ConnectEvent, ExecEvent, FileActionEvent, OpenEvent};
 
 #[map]
 static EXEC_EVENTS: PerfEventArray<ExecEvent> = PerfEventArray::new(0);
@@ -18,6 +18,9 @@ static OPEN_EVENTS: PerfEventArray<OpenEvent> = PerfEventArray::new(0);
 
 #[map]
 static CONNECT_EVENTS: PerfEventArray<ConnectEvent> = PerfEventArray::new(0);
+
+#[map]
+static FILE_ACTION_EVENTS: PerfEventArray<FileActionEvent> = PerfEventArray::new(0);
 
 #[tracepoint]
 pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
@@ -106,6 +109,62 @@ fn try_sys_enter_connect(ctx: TracePointContext) -> Result<u32, u32> {
     }
 
     CONNECT_EVENTS.output(&ctx, &event, 0);
+    Ok(0)
+}
+
+#[tracepoint]
+pub fn sys_enter_mkdirat(ctx: TracePointContext) -> u32 {
+    match try_sys_enter_mkdirat(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret,
+    }
+}
+
+fn try_sys_enter_mkdirat(ctx: TracePointContext) -> Result<u32, u32> {
+    let mut event = FileActionEvent {
+        pid: ctx.tgid(),
+        comm: [0; 16],
+        filename: [0; 128],
+        action: 1, // mkdir
+    };
+
+    event.comm = bpf_get_current_comm().map_err(|_| 1u32)?;
+
+    // pathname is at offset 24 in sys_enter_mkdirat
+    let filename_ptr: *const u8 = unsafe { ctx.read_at(24).map_err(|_| 1u32)? };
+    unsafe {
+        bpf_probe_read_user_str(filename_ptr, &mut event.filename).map_err(|_| 1u32)?;
+    }
+
+    FILE_ACTION_EVENTS.output(&ctx, &event, 0);
+    Ok(0)
+}
+
+#[tracepoint]
+pub fn sys_enter_unlinkat(ctx: TracePointContext) -> u32 {
+    match try_sys_enter_unlinkat(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret,
+    }
+}
+
+fn try_sys_enter_unlinkat(ctx: TracePointContext) -> Result<u32, u32> {
+    let mut event = FileActionEvent {
+        pid: ctx.tgid(),
+        comm: [0; 16],
+        filename: [0; 128],
+        action: 2, // unlink
+    };
+
+    event.comm = bpf_get_current_comm().map_err(|_| 1u32)?;
+
+    // pathname is at offset 24 in sys_enter_unlinkat
+    let filename_ptr: *const u8 = unsafe { ctx.read_at(24).map_err(|_| 1u32)? };
+    unsafe {
+        bpf_probe_read_user_str(filename_ptr, &mut event.filename).map_err(|_| 1u32)?;
+    }
+
+    FILE_ACTION_EVENTS.output(&ctx, &event, 0);
     Ok(0)
 }
 
