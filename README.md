@@ -26,15 +26,36 @@ The behavioral patterns and signatures documented within this project will direc
 ## Initial Technical Choices
 
 *   **Isolated Environment:** Starting with **Docker containers** for ease of setup and iteration, with an option to move to **Virtual Machines (QEMU/KVM)** for stronger isolation if needed for hostile executables.
-*   **Monitoring:** Primarily **eBPF** for low-overhead, kernel-level observation.
-*   **Database:** (To be determined - user preference needed)
-*   **Development Language:** (To be determined - likely Rust or Python for analysis tools)
+*   **Monitoring:** **eBPF** for low-overhead, kernel-level observation of:
+    *   Process execution (`execve`)
+    *   File access (`openat`, `mkdirat`, `unlinkat`)
+    *   Network connectivity (`connect`)
+*   **Database:** **SQLite** for storing captured behavioral data.
+*   **Development Language:** **Rust** for eBPF collection and user-space analysis tools.
+
+## Getting Started
+
+### Prerequisites
+
+*   Rust (Nightly toolchain required for eBPF compilation)
+*   `bpf-linker` (`cargo install bpf-linker`)
+*   `rust-src` component (`rustup component add rust-src --toolchain nightly`)
+
+### Building
+
+To build the eBPF programs:
+```bash
+./scripts/build_ebpf.sh
+```
+
+To build and test the user-space analyzer:
+```bash
+cargo test -p bot-analyzer
+```
 
 ## Next Steps
 
-1.  Decide on the specific database technology for storing behavioral data.
-2.  Determine the development language for analysis tools within this project.
-3.  Set up the initial Docker-based isolated environment.
-4.  Develop initial eBPF programs for capturing basic behavioral events within the isolated environment.
-5.  Implement data ingestion and storage mechanisms.
-6.  Begin analyzing initial captured bot behaviors.
+1.  Enhance behavioral pattern extraction logic.
+2.  Expand monitoring to include more syscalls (e.g., `bind`, `chmod`, `ptrace`).
+3.  Integrate with `eBPF CPU Guardian` for real-time threat detection.
+4.  Begin analyzing initial captured bot behaviors.
