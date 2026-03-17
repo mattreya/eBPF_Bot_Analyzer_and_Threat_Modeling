@@ -8,7 +8,9 @@ use aya_ebpf::{
     programs::TracePointContext,
     EbpfContext,
 };
-use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent};
+use bot_analyzer_common::{
+    ConnectEvent, ExecEvent, FileActionEvent, OpenEvent, FILE_ACTION_MKDIR, FILE_ACTION_UNLINK,
+};
 
 #[map]
 static EXEC_EVENTS: PerfEventArray<ExecEvent> = PerfEventArray::new(0);
@@ -18,6 +20,9 @@ static OPEN_EVENTS: PerfEventArray<OpenEvent> = PerfEventArray::new(0);
 
 #[map]
 static CONNECT_EVENTS: PerfEventArray<ConnectEvent> = PerfEventArray::new(0);
+
+#[map]
+static FILE_ACTION_EVENTS: PerfEventArray<FileActionEvent> = PerfEventArray::new(0);
 
 #[tracepoint]
 pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
@@ -88,12 +93,20 @@ fn try_sys_enter_connect(ctx: TracePointContext) -> Result<u32, u32> {
         comm: [0; 16],
         addr: [0; 4],
         port: 0,
+        _padding: [0; 2],
     };
 
     event.comm = bpf_get_current_comm().map_err(|_| 1u32)?;
 
     // uservaddr pointer is at offset 24 in sys_enter_connect
     let sockaddr_ptr: *const u8 = unsafe { ctx.read_at(24).map_err(|_| 1u32)? };
+
+    // Check sa_family (at offset 0 of sockaddr)
+    // AF_INET is 2
+    let sa_family: u16 = unsafe { bpf_probe_read_user(sockaddr_ptr as *const u16).map_err(|_| 1u32)? };
+    if sa_family != 2 {
+        return Ok(0);
+    }
 
     // We assume IPv4 for now (struct sockaddr_in)
     // offset 2 is sin_port (2 bytes), offset 4 is sin_addr (4 bytes)
@@ -106,6 +119,64 @@ fn try_sys_enter_connect(ctx: TracePointContext) -> Result<u32, u32> {
     }
 
     CONNECT_EVENTS.output(&ctx, &event, 0);
+    Ok(0)
+}
+
+#[tracepoint]
+pub fn sys_enter_mkdirat(ctx: TracePointContext) -> u32 {
+    match try_sys_enter_mkdirat(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret,
+    }
+}
+
+fn try_sys_enter_mkdirat(ctx: TracePointContext) -> Result<u32, u32> {
+    let mut event = FileActionEvent {
+        pid: ctx.tgid(),
+        comm: [0; 16],
+        filename: [0; 128],
+        action: FILE_ACTION_MKDIR,
+        _padding: [0; 3],
+    };
+
+    event.comm = bpf_get_current_comm().map_err(|_| 1u32)?;
+
+    // pathname pointer is at offset 24 in sys_enter_mkdirat
+    let filename_ptr: *const u8 = unsafe { ctx.read_at(24).map_err(|_| 1u32)? };
+    unsafe {
+        bpf_probe_read_user_str(filename_ptr, &mut event.filename).map_err(|_| 1u32)?;
+    }
+
+    FILE_ACTION_EVENTS.output(&ctx, &event, 0);
+    Ok(0)
+}
+
+#[tracepoint]
+pub fn sys_enter_unlinkat(ctx: TracePointContext) -> u32 {
+    match try_sys_enter_unlinkat(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret,
+    }
+}
+
+fn try_sys_enter_unlinkat(ctx: TracePointContext) -> Result<u32, u32> {
+    let mut event = FileActionEvent {
+        pid: ctx.tgid(),
+        comm: [0; 16],
+        filename: [0; 128],
+        action: FILE_ACTION_UNLINK,
+        _padding: [0; 3],
+    };
+
+    event.comm = bpf_get_current_comm().map_err(|_| 1u32)?;
+
+    // pathname pointer is at offset 24 in sys_enter_unlinkat
+    let filename_ptr: *const u8 = unsafe { ctx.read_at(24).map_err(|_| 1u32)? };
+    unsafe {
+        bpf_probe_read_user_str(filename_ptr, &mut event.filename).map_err(|_| 1u32)?;
+    }
+
+    FILE_ACTION_EVENTS.output(&ctx, &event, 0);
     Ok(0)
 }
 
