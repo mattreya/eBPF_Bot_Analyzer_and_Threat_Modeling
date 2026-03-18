@@ -4,7 +4,7 @@ use aya::maps::perf::AsyncPerfEventArray;
 use aya::programs::TracePoint;
 use aya::{include_bytes_aligned, Ebpf};
 use aya_log::EbpfLogger;
-use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent};
+use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent, FileActionEvent};
 use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::signal;
@@ -52,9 +52,18 @@ async fn main() -> anyhow::Result<()> {
     program_connect.load()?;
     program_connect.attach("syscalls", "sys_enter_connect")?;
 
+    let program_mkdir: &mut TracePoint = bpf.program_mut("sys_enter_mkdirat").unwrap().try_into()?;
+    program_mkdir.load()?;
+    program_mkdir.attach("syscalls", "sys_enter_mkdirat")?;
+
+    let program_unlink: &mut TracePoint = bpf.program_mut("sys_enter_unlinkat").unwrap().try_into()?;
+    program_unlink.load()?;
+    program_unlink.attach("syscalls", "sys_enter_unlinkat")?;
+
     let mut exec_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("EXEC_EVENTS").unwrap())?;
     let mut open_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("OPEN_EVENTS").unwrap())?;
     let mut connect_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("CONNECT_EVENTS").unwrap())?;
+    let mut file_action_perf_array = AsyncPerfEventArray::try_from(bpf.take_map("FILE_ACTION_EVENTS").unwrap())?;
 
     let online_cpus = aya::util::online_cpus().map_err(|(_, e)| anyhow::anyhow!("Failed to get online CPUs: {}", e))?;
 
@@ -64,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         let mut exec_buf = exec_perf_array.open(cpu_id, None)?;
         let mut open_buf = open_perf_array.open(cpu_id, None)?;
         let mut connect_buf = connect_perf_array.open(cpu_id, None)?;
+        let mut file_action_buf = file_action_perf_array.open(cpu_id, None)?;
 
         let conn_exec = Arc::clone(&conn);
         tasks.push(Box::pin(async move {
@@ -124,6 +134,26 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }));
+
+        let conn_file_action = Arc::clone(&conn);
+        tasks.push(Box::pin(async move {
+            let mut buffers = (0..10).map(|_| BytesMut::with_capacity(1024)).collect::<Vec<_>>();
+            loop {
+                match file_action_buf.read_events(&mut buffers).await {
+                    Ok(events) => {
+                        for i in 0..events.read {
+                            let buf = &buffers[i];
+                            let event = unsafe { (buf.as_ptr() as *const FileActionEvent).read_unaligned() };
+                            let conn = conn_file_action.lock().await;
+                            if let Err(e) = db::log_file_action_event(&conn, &event) {
+                                error!("Failed to log file action event: {}", e);
+                            }
+                        }
+                    },
+                    Err(e) => { error!("Error reading file action events: {}", e); break; }
+                }
+            }
+        }));
     }
 
     info!("Waiting for events... Press Ctrl+C to exit.");
@@ -140,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
-    use bot_analyzer_common::ExecEvent;
+    use bot_analyzer_common::{ExecEvent, FileActionEvent, FILE_ACTION_MKDIR};
 
     #[tokio::test]
     async fn test_db_init() {
@@ -226,6 +256,7 @@ mod tests {
             comm,
             addr: [127, 0, 0, 1],
             port: 8080,
+            _padding: [0; 2],
         };
 
         let res = db::log_connect_event(&conn, &event);
@@ -241,5 +272,39 @@ mod tests {
         assert_eq!(pid, 1234);
         assert_eq!(addr_str, "127.0.0.1");
         assert_eq!(port, 8080);
+    }
+
+    #[tokio::test]
+    async fn test_log_file_action_event() {
+        let tmp_file = NamedTempFile::new().unwrap();
+        let path = tmp_file.path().to_str().unwrap();
+        let conn = db::init_db(path).unwrap();
+
+        let mut comm = [0u8; 16];
+        comm[..4].copy_from_slice(b"test");
+        let mut filename = [0u8; 128];
+        filename[..10].copy_from_slice(b"/tmp/test\0");
+
+        let event = FileActionEvent {
+            pid: 1234,
+            comm,
+            filename,
+            action: FILE_ACTION_MKDIR,
+            _padding: [0; 3],
+        };
+
+        let res = db::log_file_action_event(&conn, &event);
+        assert!(res.is_ok());
+
+        let mut stmt = conn.prepare("SELECT pid, filename, action FROM file_action_events").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let pid: u32 = row.get(0).unwrap();
+        let filename_str: String = row.get(1).unwrap();
+        let action: String = row.get(2).unwrap();
+
+        assert_eq!(pid, 1234);
+        assert_eq!(filename_str, "/tmp/test");
+        assert_eq!(action, "mkdir");
     }
 }
