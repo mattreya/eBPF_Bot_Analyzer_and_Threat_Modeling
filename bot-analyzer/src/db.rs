@@ -1,5 +1,5 @@
 use rusqlite::{params, Connection, Result};
-use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent};
+use bot_analyzer_common::{ConnectEvent, ExecEvent, OpenEvent, FileActionEvent, FILE_ACTION_MKDIR};
 
 pub fn init_db(path: &str) -> Result<Connection> {
     let conn = Connection::open(path)?;
@@ -36,6 +36,17 @@ pub fn init_db(path: &str) -> Result<Connection> {
         )",
         [],
     )?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS file_action_events (
+            id INTEGER PRIMARY KEY,
+            pid INTEGER,
+            comm TEXT,
+            filename TEXT,
+            action_type TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )",
+        [],
+    )?;
     Ok(conn)
 }
 
@@ -65,6 +76,21 @@ pub fn log_open_event(conn: &Connection, event: &OpenEvent) -> Result<()> {
     conn.execute(
         "INSERT INTO open_events (pid, comm, filename, flags) VALUES (?1, ?2, ?3, ?4)",
         params![event.pid, comm, filename, event.flags],
+    )?;
+    Ok(())
+}
+
+pub fn log_file_action_event(conn: &Connection, event: &FileActionEvent) -> Result<()> {
+    let comm = String::from_utf8_lossy(&event.comm).trim_matches(char::from(0)).to_string();
+    let filename = String::from_utf8_lossy(&event.filename).trim_matches(char::from(0)).to_string();
+    let action_type = if event.action_type == FILE_ACTION_MKDIR {
+        "MKDIR"
+    } else {
+        "UNLINK"
+    };
+    conn.execute(
+        "INSERT INTO file_action_events (pid, comm, filename, action_type) VALUES (?1, ?2, ?3, ?4)",
+        params![event.pid, comm, filename, action_type],
     )?;
     Ok(())
 }
