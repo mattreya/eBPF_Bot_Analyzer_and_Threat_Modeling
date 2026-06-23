@@ -27,9 +27,25 @@ pub struct ConnectEvent {
     pub port: u16,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileActionEvent {
+    pub pid: u32,
+    pub ppid: u32,
+    pub comm: [u8; 16],
+    pub filename: [u8; 128],
+    pub action_type: u32,
+    pub _padding: u32,
+}
+
+pub const FILE_ACTION_MKDIR: u32 = 1;
+pub const FILE_ACTION_UNLINK: u32 = 2;
+
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for ExecEvent {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for OpenEvent {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for ConnectEvent {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for FileActionEvent {}
